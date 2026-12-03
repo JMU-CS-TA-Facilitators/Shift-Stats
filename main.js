@@ -98,18 +98,21 @@ async function init() {
     const results = await Promise.all(csvText.map((file,i) => csvToChartData(file, defaultData[i])))
       .then((semesters) => {
         let allTime = {
-          labels:[], datavals:[], uniqueCounts:[]
+          labels:[], datavals:[], uniqueCounts:[], shifts:[]
         }
         console.log("semesters", semesters)
-        semesters.forEach(({ labels, datavals, uniqueCounts }, i) => {
+        semesters.forEach(({ labels, datavals, uniqueCounts, shifts }, i) => {
           allTime.labels = allTime.labels.concat(labels)
           allTime.datavals = allTime.datavals.concat(datavals)
           allTime.uniqueCounts = allTime.uniqueCounts.concat(uniqueCounts)
+          allTime.shifts = allTime.shifts.concat(shifts)
         });
+        const allTimeContainer = addAggregateChartContainer(document.getElementById("attendance-charts"), `All Courses All Time`, true);
         makeAggregateChart(
           { labels:allTime.labels, datavals: allTime.uniqueCounts },
-          addAggregateChartContainer(document.getElementById("attendance-charts"), `All Courses All Time`, true)
+          allTimeContainer
         );
+        makeShiftSlotHistogram(allTime.shifts, allTimeContainer.details);
       });
   })
   defaultBtn.click()
@@ -224,7 +227,141 @@ function taDataToChartData(data) {
   );
   console.log("uniqueLabels", uniqueLabels);
   console.log("labels", labels, "datavals", datavals, mapped, data);
-  return { labels: uniqueLabels, datavals, uniqueCounts };
+  const shifts = mapped.map((m, i) => ({
+    day: shiftDay(m),
+    time: shiftTime(m.time),
+    attendance: datavals[i].total,
+  }));
+  return { labels: uniqueLabels, datavals, uniqueCounts, shifts };
+}
+
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+// use the day the TA chose (dates are sometimes mistyped); the 3-5 slot is Sunday only, and
+// fall back to the weekday of the reported date if no day was chosen
+function shiftDay({ date, day, time }) {
+  if (/Sunday only/i.test(time || "")) return "Sunday";
+  if (day) return day;
+  const d = new Date(date);
+  return date && !isNaN(d) ? DAY_NAMES[d.getDay()] : "Unknown";
+}
+
+// "3-5 pm Sunday only" -> "3-5 pm"
+function shiftTime(time) {
+  if (!time) return "Unknown";
+  return time.replace(/\s*Sunday only\s*/i, "").trim();
+}
+
+function slotStartHour(time) {
+  const m = /^(\d+)/.exec(time);
+  return m ? parseInt(m[1], 10) : 99;
+}
+
+// group shift reports by day + time slot and summarize attendance for each slot
+function shiftSlotStats(shifts) {
+  const slots = new Map();
+  for (const { day, time, attendance } of shifts) {
+    const key = `${day} ${time}`;
+    if (!slots.has(key)) {
+      slots.set(key, { key, day, time, total: 0, reports: 0, max: 0, zeroShifts: 0 });
+    }
+    const s = slots.get(key);
+    s.reports += 1;
+    if (!isNaN(attendance)) {
+      s.total += attendance;
+      s.max = Math.max(s.max, attendance);
+      if (attendance === 0) s.zeroShifts += 1;
+    }
+  }
+  return Array.from(slots.values()).sort((a, b) => {
+    const dayDiff = DAY_NAMES.indexOf(a.day) - DAY_NAMES.indexOf(b.day);
+    if (dayDiff !== 0) return dayDiff;
+    return slotStartHour(a.time) - slotStartHour(b.time);
+  });
+}
+
+function makeShiftSlotHistogram(shifts, details) {
+  const stats = shiftSlotStats(shifts);
+  const section = document.createElement("section");
+  section.classList.add("shift-slot-histogram");
+  const heading = document.createElement("h3");
+  heading.textContent = "Attendance by shift time";
+  section.appendChild(heading);
+  const note = document.createElement("p");
+  note.classList.add("text-body-secondary");
+  note.textContent =
+    "Total students helped across every reported shift in each time slot. Counts are what TAs reported per shift, so a student who came to the same slot on several weeks is counted each time.";
+  section.appendChild(note);
+
+  const canvasWrap = document.createElement("div");
+  canvasWrap.classList.add("attendance-chart-container");
+  const canvas = document.createElement("canvas");
+  canvas.setAttribute("width", 40);
+  canvas.setAttribute("height", 15);
+  canvas.classList.add("attendance-chart");
+  canvasWrap.appendChild(canvas);
+  section.appendChild(canvasWrap);
+
+  const table = document.createElement("table");
+  table.classList.add("table", "table-sm");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const h of ["Shift", "Total attendance", "Shifts reported", "Avg per shift", "Busiest shift", "Shifts with 0"]) {
+    const th = document.createElement("th");
+    th.setAttribute("scope", "col");
+    th.textContent = h;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const s of stats) {
+    const row = document.createElement("tr");
+    const th = document.createElement("th");
+    th.setAttribute("scope", "row");
+    th.textContent = s.key;
+    row.appendChild(th);
+    for (const v of [s.total, s.reports, (s.total / s.reports).toFixed(1), s.max, s.zeroShifts]) {
+      const td = document.createElement("td");
+      td.textContent = v;
+      row.appendChild(td);
+    }
+    tbody.appendChild(row);
+  }
+  table.appendChild(tbody);
+  section.appendChild(table);
+  details.appendChild(section);
+
+  new Chart(canvas.getContext("2d"), {
+    type: "bar",
+    data: {
+      labels: stats.map((s) => s.key),
+      datasets: [
+        {
+          label: "Total attendance",
+          data: stats.map((s) => s.total),
+          backgroundColor: COLORS[5],
+        },
+      ],
+    },
+    options: {
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            afterLabel: (ctx) => {
+              const s = stats[ctx.dataIndex];
+              return `${s.reports} shifts reported, avg ${(s.total / s.reports).toFixed(1)} per shift`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: { title: { display: true, text: "shift (day and time)" } },
+        y: { title: { display: true, text: "students helped" }, beginAtZero: true },
+      },
+    },
+  });
 }
 
 function makeAggregateChart(
@@ -504,20 +641,19 @@ function addChartContainer(container, title, isOpen = false) {
 }
 
 function didParse(results, file, dataLabel) {
-  const { labels, datavals, uniqueCounts } = taDataToChartData(results.data);
+  const { labels, datavals, uniqueCounts, shifts } = taDataToChartData(results.data);
   const chartContainer = document.getElementById("attendance-charts");
   // makeAggregateChart({ labels, datavals }, addAggregateChartContainer(chartContainer, "All Courses", true));
   console.log('about to makeaggregate for ', results, file, dataLabel)
-  makeAggregateChart(
-    { labels, datavals: uniqueCounts },
-    addAggregateChartContainer(chartContainer, `All Courses ${dataLabel}`)
-  );
+  const semesterContainer = addAggregateChartContainer(chartContainer, `All Courses ${dataLabel}`);
+  makeAggregateChart({ labels, datavals: uniqueCounts }, semesterContainer);
+  makeShiftSlotHistogram(shifts, semesterContainer.details);
 
   // if the first chart is interactive, maybe we don't want the subsequent?
   // LINES.forEach((line, i) => {
   //   makeIndividualChart({labels, datavals}, line, i, addChartContainer(chartContainer, line));
   // })
-  return {labels, datavals, uniqueCounts};
+  return {labels, datavals, uniqueCounts, shifts};
 }
 
 init();
